@@ -3,21 +3,29 @@ set -euo pipefail
 
 # If a pinentry program has not already been specified via the
 # PINENTRY_TMUX_PROGRAM environment variable, look within the path for an
-# executable named "pinentry".
+# executable named "pinentry-curses", then "pinentry".
 if [[ -z "${PINENTRY_TMUX_PROGRAM:-}" ]]; then
+	self=$(realpath -- "$0")
 	while read -r pinentry_program; do
-		if [[ "$pinentry_program" = "$0" || ! -x "$pinentry_program" ]]; then
+		if [[ ! -x "$pinentry_program" || "$(realpath -- "$pinentry_program")" = "$self" ]]; then
 			continue
 		fi
 
 		PINENTRY_TMUX_PROGRAM="$pinentry_program"
 		break
-	done < <(which -a pinentry)
+	done < <(which -a pinentry-curses pinentry)
+fi
+
+if [[ "${PINENTRY_TMUX_PROGRAM:-}" != /* || ! -x "$PINENTRY_TMUX_PROGRAM" ]]; then
+	echo "pinentry-tmux: PINENTRY_TMUX_PROGRAM must be an absolute path to an executable" >&2
+	exit 1
 fi
 
 # Inside the popup: run the real pinentry, with its input and output
 # forwarded to the caller pinentry-tmux process.
 if [[ -n "${PINENTRY_TMUX_CALLER:-}" ]]; then
+	# Read the popup's tty before stdin is redirected to the FIFO.
+	popup_tty=$(tty)
 	exec 1>"$PINENTRY_TMUX_STDOUT" 0<"$PINENTRY_TMUX_STDIN"
 	unset TMUX_TMPDIR TMUX
 
@@ -25,7 +33,7 @@ if [[ -n "${PINENTRY_TMUX_CALLER:-}" ]]; then
 	trap 'kill -USR1 "$PINENTRY_TMUX_CALLER"' INT
 
 	# Force the TTY type to xterm for compatibility.
-	"$PINENTRY_TMUX_PROGRAM" --ttyname="$(tty)" --ttytype=xterm
+	"$PINENTRY_TMUX_PROGRAM" --ttyname="$popup_tty" --ttytype=xterm
 	exit
 fi
 
@@ -44,14 +52,12 @@ cleanup() {
 	rm -rf "$fifodir"
 
 	if [[ -n "${pid_popup:-}" ]] && kill -0 "$pid_popup" &>/dev/null; then
-		tmux display-popup -C
+		tmux display-popup ${client:+-c "$client"} -C
 	fi
 
 	if [[ -n "${pid_in_sock:-}" ]] && kill -0 "$pid_in_sock" &>/dev/null; then
 		kill -INT "$pid_in_sock"
 	fi
-
-	echo "BYE"
 }
 
 abort() {
@@ -62,37 +68,92 @@ abort() {
 trap abort USR1
 trap cleanup EXIT INT
 
-cat <"$PINENTRY_TMUX_STDIN" &
-pid_in_sock=$!
-
-# Create the popup, forwarding all environment variables to it.
-{
-	envs=()
-	while read -r envvar; do
-		envs+=(-e "$envvar")
-	done < <(env)
-
-	tmux display-popup -E \
-		"${envs[@]}" \
-		-e "PINENTRY_TMUX_CALLER=$$" \
-		-e "PINENTRY_TMUX_STDIN=$PINENTRY_TMUX_STDOUT" \
-		-e "PINENTRY_TMUX_STDOUT=$PINENTRY_TMUX_STDIN" \
-		-T "[ pinentry-tmux ]" \
-		-B \
-		-w 78 \
-		-h 18 \
-		"$0"
-} &>/dev/null &
-pid_popup=$!
-
-# Forward STDIN to the popup, intercepting the options that must not reach it.
-exec 3>"$PINENTRY_TMUX_STDOUT"
-while IFS='' read -r line; do
-	case "$line" in
-		"OPTION ttyname="*) echo "OK" ;;
-		"GETINFO flavor"*) printf 'D pinentry-tmux\nOK\n' ;;
-		*) printf '%s\n' "$line" >&3 ;;
-	esac
+# Only forward variables the popup needs; the values appear in the tmux
+# client's argv, which other local users can read.
+forward_env=()
+for name in TERM LANG HOME PATH GPG_TTY PINENTRY_USER_DATA DISPLAY \
+	WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS $(compgen -e LC_ || true); do
+	if [[ -n "${!name+x}" ]]; then
+		forward_env+=(-e "$name=${!name}")
+	fi
 done
 
-wait "$pid_in_sock"
+start_popup() {
+	local ttyname="$1"
+
+	client=""
+	if [[ -n "$ttyname" ]]; then
+		client=$(tmux list-clients -F '#{client_tty} #{client_name}' |
+			awk -v tty="$ttyname" '$1 == tty { print $2; exit }') || true
+	fi
+
+	{
+		tmux display-popup -E \
+			${client:+-c "$client"} \
+			"${forward_env[@]}" \
+			-e "PINENTRY_TMUX_PROGRAM=$PINENTRY_TMUX_PROGRAM" \
+			-e "PINENTRY_TMUX_CALLER=$$" \
+			-e "PINENTRY_TMUX_STDIN=$PINENTRY_TMUX_STDOUT" \
+			-e "PINENTRY_TMUX_STDOUT=$PINENTRY_TMUX_STDIN" \
+			-T "[ pinentry-tmux ]" \
+			-B \
+			-w 78 \
+			-h 18 \
+			"$0" || kill -USR1 $$
+	} &>/dev/null &
+	pid_popup=$!
+}
+
+# The popup needs the client tty from the OPTION lines, so answer them here
+# and replay them to the real pinentry once the popup exists.
+echo "OK Pleased to meet you"
+
+buffered=()
+ttyname=""
+started=""
+while IFS='' read -r line; do
+	case "$line" in
+		"OPTION ttyname="*)
+			ttyname="${line#OPTION ttyname=}"
+			echo "OK"
+			continue
+			;;
+		"GETINFO flavor"*)
+			printf 'D pinentry-tmux\nOK\n'
+			continue
+			;;
+		OPTION*)
+			if [[ -z "$started" ]]; then
+				buffered+=("$line")
+				echo "OK"
+				continue
+			fi
+			;;
+	esac
+
+	if [[ -z "$started" ]]; then
+		started=1
+		start_popup "$ttyname"
+
+		# Drop the real pinentry's greeting and its replies to replayed lines.
+		{
+			for ((i = 0; i <= ${#buffered[@]}; i++)); do
+				IFS='' read -r _
+			done
+			cat
+		} <"$PINENTRY_TMUX_STDIN" &
+		pid_in_sock=$!
+
+		# Read-write open so a dead popup cannot block this script.
+		exec 3<>"$PINENTRY_TMUX_STDOUT"
+		for buffered_line in ${buffered[@]+"${buffered[@]}"}; do
+			printf '%s\n' "$buffered_line" >&3
+		done
+	fi
+
+	printf '%s\n' "$line" >&3
+done
+
+if [[ -n "${pid_in_sock:-}" ]]; then
+	wait "$pid_in_sock"
+fi

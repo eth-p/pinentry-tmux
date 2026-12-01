@@ -15,10 +15,8 @@ if [[ -z "${PINENTRY_TMUX_PROGRAM:-}" ]]; then
 	done < <(which -a pinentry)
 fi
 
-# -----------------------------------------------------------------------------
-# Popup: run the real pinentry and forward its input and output to the caller
-# pinentry-tmux process.
-# -----------------------------------------------------------------------------
+# Inside the popup: run the real pinentry, with its input and output
+# forwarded to the caller pinentry-tmux process.
 if [[ -n "${PINENTRY_TMUX_CALLER:-}" ]]; then
 	exec 1>"$PINENTRY_TMUX_STDOUT" 0<"$PINENTRY_TMUX_STDIN"
 	unset TMUX_TMPDIR TMUX
@@ -30,10 +28,6 @@ if [[ -n "${PINENTRY_TMUX_CALLER:-}" ]]; then
 	"$PINENTRY_TMUX_PROGRAM" --ttyname="$(tty)" --ttytype=xterm
 	exit
 fi
-
-# -----------------------------------------------------------------------------
-# pinentry-tmux
-# -----------------------------------------------------------------------------
 
 # If we're not running in a pane, call the original pinentry directly.
 if ! tmux display-message -p "#{client_name}" &>/dev/null; then
@@ -68,7 +62,6 @@ abort() {
 trap abort USR1
 trap cleanup EXIT INT
 
-# Forward the popup's output to STDOUT.
 cat <"$PINENTRY_TMUX_STDIN" &
 pid_in_sock=$!
 
@@ -92,16 +85,14 @@ pid_in_sock=$!
 } &>/dev/null &
 pid_popup=$!
 
-# Forward STDIN to the popup.
-# A couple options need to be intercepted for this to work properly.
+# Forward STDIN to the popup, intercepting the options that must not reach it.
 exec 3>"$PINENTRY_TMUX_STDOUT"
 while IFS='' read -r line; do
 	case "$line" in
 		"OPTION ttyname="*) echo "OK" ;;
-		"GETINFO flavor"*) echo "D pinentry-tmux"; echo "OK" ;;
+		"GETINFO flavor"*) printf 'D pinentry-tmux\nOK\n' ;;
 		*) printf '%s\n' "$line" >&3 ;;
 	esac
 done
 
-# Wait for the real pinentry to finish.
 wait "$pid_in_sock"
